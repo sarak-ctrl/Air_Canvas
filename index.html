@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Project#1</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; display: flex; align-items: center;
+           justify-content: center; height: 100vh; overflow: hidden; }
+    #container { position: relative; width: 640px; height: 480px; }
+    video { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            transform: scaleX(-1); border-radius: 12px; opacity: 0; }
+    #drawCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; border-radius: 12px; }
+    #uiCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; border-radius: 12px; }
+  </style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="drawCanvas"></canvas>
+  <canvas id="uiCanvas"></canvas>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+
+<script>
+const videoEl = document.getElementById('video');
+const drawCanvas = document.getElementById('drawCanvas');
+const uiCanvas = document.getElementById('uiCanvas');
+const dctx = drawCanvas.getContext('2d');
+const uctx = uiCanvas.getContext('2d');
+drawCanvas.width = uiCanvas.width = 640;
+drawCanvas.height = uiCanvas.height = 480;
+
+// ─── State ───────────────────────────────────────────────────────────────────
+let currentColor = '#fff';
+let currentTool = 'pen';
+let currentSize = 4;
+let whiteCanvas = false;
+let toolbarOpen = false;
+let voiceStatus = 'Show five fingers to open the menu and speak a command.';
+let recognition = null;
+let recognizing = false;
+let speechSupported = false;
+
+// Smoothed finger position
+let smoothX = 320, smoothY = 240;
+let rawX = 320, rawY = 240;
+const SMOOTH = 0.4; // increased for better responsiveness
+
+// Drawing continuity
+let lastX = null, lastY = null;
+let isDrawing = false;
+let drawFrames = 0; // must hold draw gesture for N frames before drawing starts
+const DRAW_CONFIRM = 4;
+let drawCooldown = 0; // continue drawing for N frames after gesture lost
+const DRAW_COOLDOWN = 8;
+
+// Five-finger debounce — must hold for 40 frames
+let fiveFrames = 0;
+const FIVE_THRESHOLD = 60; // increased from 40
+
+// Gesture stability — only switch gesture after N consistent frames
+let gestureBuffer = [];
+const GESTURE_STABLE = 5;
+let stableGesture = 'none';
+
+// Hover for toolbar
+let hoverTarget = null;
+let hoverFrames = 0;
+const HOVER_THRESHOLD = 30;
+
+// ─── Tool definitions ────────────────────────────────────────────────────────
+const colors = ['#fff','#ff4444','#44aaff','#ffe066','#44ff88','#ff88cc','#ff8800','#aa44ff','#111'];
+const tools  = ['pen','brush','marker','eraser','spray'];
+const sizes  = [2, 4, 10, 20];
+const sizeLabels = ['S','M','L','XL'];
+
+// ─── Toolbar layout ───────────────────────────────────────────────────────────
+function buildToolbarItems() {
+  let items = [];
+  const cx = 320;
+
+  items.push({ type: 'title', x: cx, y: 55, text: '✏️ Drawing Tools — hover to select' });
+
+  // Canvas mode
+  [['📷 Camera', 0], ['🤍 White Canvas', 1]].forEach(([label, i]) => {
+    items.push({ type: 'canvasMode', x: 195 + i * 185, y: 95, w: 155, h: 36, label, index: i });
+  });
+
+  // Tools
+  const toolLabels = ['🖊 Pen','🖌 Brush','🖍 Marker','⬜ Eraser','💨 Spray'];
+  toolLabels.forEach((label, i) => {
+    items.push({ type: 'tool', x: 55 + i * 118, y: 158, w: 105, h: 34, label, index: i });
+  });
+
+  // Colors
+  colors.forEach((c, i) => {
+    items.push({ type: 'color', x: 68 + i * 58, y: 220, r: 18, color: c, index: i });
+  });
+
+  // Sizes
+  sizes.forEach((s, i) => {
+    items.push({ type: 'size', x: 170 + i * 88, y: 278, r: 22, label: sizeLabels[i], value: s, index: i });
+  });
+
+  // Buttons
+  items.push({ type: 'clear', x: 210, y: 340, w: 140, h: 38, label: '🗑 Clear All' });
+  items.push({ type: 'done',  x: 390, y: 340, w: 140, h: 38, label: '✅ Done' });
+
+  return items;
+}
+const toolbarItems = buildToolbarItems();
+
+// ─── Gesture detection (strict) ───────────────────────────────────────────────
+function detectGesture(lm) {
+  const tips = [8, 12, 16, 20];
+  const pips = [6, 10, 14, 18];
+  const dips = [7, 11, 15, 19];
+
+  // Finger is extended only if tip is clearly above both dip AND pip
+  const extended = tips.map((t, i) =>
+    lm[t].y < lm[dips[i]].y - 0.025 &&
+    lm[t].y < lm[pips[i]].y - 0.01
+  );
+
+  const thumbTip = lm[4];
+  const thumbIp  = lm[3];
+  const thumbMcp = lm[2];
+  const thumbExtended = Math.abs(thumbTip.x - thumbMcp.x) > 0.08; // increased from 0.06
+
+  const [idx, mid, ring, pinky] = extended;
+
+  // FIVE: all 4 fingers clearly extended + thumb out
+  if (idx && mid && ring && pinky && thumbExtended) return 'five';
+
+  // DRAW: index up, others mostly down (less strict)
+  const middleCurled = lm[12].y > lm[10].y + 0.02; // reduced from 0.03
+  const ringCurled   = lm[16].y > lm[14].y + 0.01; // reduced from 0.02
+  const pinkyCurled  = lm[20].y > lm[18].y + 0.01; // reduced from 0.02
+
+  if (idx && middleCurled && ringCurled && pinkyCurled) return 'draw';
+
+  return 'other';
+}
+
+// Stabilize gesture — only report a gesture after it's held for N frames
+function getStableGesture(raw) {
+  gestureBuffer.push(raw);
+  if (gestureBuffer.length > GESTURE_STABLE) gestureBuffer.shift();
+  // Return raw gesture only if all recent frames agree
+  if (gestureBuffer.every(g => g === raw)) return raw;
+  return stableGesture; // keep previous stable gesture
+}
+
+// ─── Toolbar helpers ───────────────────────────────────────────────────────────
+function isOver(item, fx, fy) {
+  if (item.type === 'color' || item.type === 'size') {
+    return Math.hypot(fx - item.x, fy - item.y) < item.r + 12;
+  }
+  return fx > item.x - item.w/2 - 8 && fx < item.x + item.w/2 + 8 &&
+         fy > item.y - item.h/2 - 8 && fy < item.y + item.h/2 + 8;
+}
+
+function getActive(item) {
+  if (item.type === 'canvasMode') return (item.index === 0) === !whiteCanvas;
+  if (item.type === 'tool')  return tools[item.index] === currentTool;
+  if (item.type === 'color') return colors[item.index] === currentColor;
+  if (item.type === 'size')  return sizes[item.index] === currentSize;
+  return false;
+}
+
+function applyItem(item) {
+  if (item.type === 'canvasMode') { whiteCanvas = item.index === 1; if (whiteCanvas) dctx.clearRect(0,0,640,480); }
+  if (item.type === 'tool')  currentTool = tools[item.index];
+  if (item.type === 'color') { currentColor = colors[item.index]; if (currentTool === 'eraser') currentTool = 'pen'; }
+  if (item.type === 'size')  currentSize = sizes[item.index];
+  if (item.type === 'clear') dctx.clearRect(0, 0, 640, 480);
+  if (item.type === 'done')  { closeToolbar(); }
+}
+
+function applyVoiceCommand(text) {
+  const cmd = text.toLowerCase();
+  let matched = false;
+
+  if (cmd.includes('white canvas') || cmd.includes('white canva') || cmd.includes('white back')) {
+    applyItem(toolbarItems.find(i => i.type === 'canvasMode' && i.index === 1));
+    matched = true;
+  }
+  if (cmd.includes('camera') || cmd.includes('webcam')) {
+    applyItem(toolbarItems.find(i => i.type === 'canvasMode' && i.index === 0));
+    matched = true;
+  }
+  if (cmd.includes('pen')) { applyItem(toolbarItems.find(i => i.type === 'tool' && i.index === 0)); matched = true; }
+  if (cmd.includes('brush')) { applyItem(toolbarItems.find(i => i.type === 'tool' && i.index === 1)); matched = true; }
+  if (cmd.includes('marker')) { applyItem(toolbarItems.find(i => i.type === 'tool' && i.index === 2)); matched = true; }
+  if (cmd.includes('eraser')) { applyItem(toolbarItems.find(i => i.type === 'tool' && i.index === 3)); matched = true; }
+  if (cmd.includes('spray')) { applyItem(toolbarItems.find(i => i.type === 'tool' && i.index === 4)); matched = true; }
+
+  const colorMap = {
+    white: 0, red: 1, blue: 2, yellow: 3,
+    green: 4, pink: 5, orange: 6, purple: 7, black: 8
+  };
+  Object.entries(colorMap).forEach(([word, index]) => {
+    if (!matched && cmd.includes(word)) {
+      applyItem(toolbarItems.find(i => i.type === 'color' && i.index === index));
+      matched = true;
+    }
+  });
+
+  if (!matched) {
+    if (cmd.includes('small')) { currentSize = sizes[0]; matched = true; }
+    if (!matched && cmd.includes('medium')) { currentSize = sizes[1]; matched = true; }
+    if (!matched && (cmd.includes('large') && !cmd.includes('extra'))) { currentSize = sizes[2]; matched = true; }
+    if (!matched && (cmd.includes('extra') || cmd.includes('xl') || cmd.includes('x l'))) { currentSize = sizes[3]; matched = true; }
+  }
+
+  if (cmd.includes('clear')) { applyItem(toolbarItems.find(i => i.type === 'clear')); matched = true; }
+  if (cmd.includes('done') || cmd.includes('close')) { applyItem(toolbarItems.find(i => i.type === 'done')); matched = true; }
+
+  if (matched) {
+    voiceStatus = `Command heard: ${text}`;
+  } else {
+    voiceStatus = `Could not recognize: ${text}. Say "white canvas", "red", "pen", "done".`;
+  }
+}
+
+function initSpeechRecognition() {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    voiceStatus = 'Speech recognition not supported in this browser.';
+    speechSupported = false;
+    return;
+  }
+
+  recognition = new SpeechRecognition();
+  recognition.continuous = false;
+  recognition.interimResults = false;
+  recognition.lang = 'en-US';
+
+  recognition.onstart = () => {
+    speechSupported = true;
+    voiceStatus = 'Listening for your command...';
+  };
+
+  recognition.onresult = event => {
+    const text = Array.from(event.results)
+      .map(result => result[0].transcript)
+      .join(' ');
+    applyVoiceCommand(text);
+  };
+
+  recognition.onerror = event => {
+    voiceStatus = `Speech error: ${event.error}`;
+  };
+
+  recognition.onend = () => {
+    recognizing = false;
+    if (toolbarOpen) {
+      setTimeout(() => { if (toolbarOpen) startSpeechRecognition(); }, 400);
+    }
+  };
+}
+
+function startSpeechRecognition() {
+  if (!recognition || recognizing) return;
+  try {
+    recognition.start();
+    recognizing = true;
+  } catch (err) {
+    voiceStatus = 'Unable to start speech recognition.';
+  }
+}
+
+function stopSpeechRecognition() {
+  if (!recognition || !recognizing) return;
+  recognition.stop();
+}
+
+function openToolbar() {
+  toolbarOpen = true;
+  voiceStatus = 'Say a command now, for example "white canvas".';
+  startSpeechRecognition();
+}
+
+function closeToolbar() {
+  toolbarOpen = false;
+  stopSpeechRecognition();
+  fiveFrames = 0;
+  gestureBuffer = [];
+  stableGesture = 'none';
+}
+
+function drawVoicePrompt() {
+  uctx.fillStyle = 'rgba(0,0,0,0.7)';
+  uctx.fillRect(20, 455, 600, 18);
+  uctx.fillStyle = '#fff';
+  uctx.font = '12px Georgia';
+  uctx.textAlign = 'left';
+  uctx.textBaseline = 'middle';
+  uctx.fillText(voiceStatus, 26, 464);
+}
+
+function updateHover(fx, fy) {
+  let found = null;
+  for (const item of toolbarItems) {
+    if (item.type === 'title') continue;
+    if (isOver(item, fx, fy)) { found = item; break; }
+  }
+  if (found && found === hoverTarget) {
+    hoverFrames++;
+    if (hoverFrames >= HOVER_THRESHOLD) {
+      applyItem(found);
+      hoverFrames = 0;
+      hoverTarget = null;
+    }
+  } else {
+    hoverTarget = found;
+    hoverFrames = 0;
+  }
+}
+
+// ─── Draw Toolbar ──────────────────────────────────────────────────────────────
+function drawToolbar(fx, fy) {
+  uctx.fillStyle = 'rgba(10,10,10,0.88)';
+  uctx.beginPath();
+  uctx.roundRect(15, 15, 610, 440, 18);
+  uctx.fill();
+
+  toolbarItems.forEach(item => {
+    if (item.type === 'title') {
+      uctx.fillStyle = '#ccc';
+      uctx.font = 'bold 16px Georgia';
+      uctx.textAlign = 'center';
+      uctx.textBaseline = 'middle';
+      uctx.fillText(item.text, item.x, item.y);
+      return;
+    }
+
+    const hovered = isOver(item, fx, fy);
+    const active  = getActive(item);
+    const progress = (hovered && hoverTarget === item) ? hoverFrames / HOVER_THRESHOLD : 0;
+
+    if (item.type === 'color') {
+      uctx.beginPath();
+      uctx.arc(item.x, item.y, item.r, 0, Math.PI*2);
+      uctx.fillStyle = item.color;
+      uctx.fill();
+      uctx.strokeStyle = hovered ? '#ffe066' : (active ? '#fff' : '#555');
+      uctx.lineWidth = hovered || active ? 3 : 1.5;
+      uctx.stroke();
+
+    } else if (item.type === 'size') {
+      uctx.beginPath();
+      uctx.arc(item.x, item.y, item.r, 0, Math.PI*2);
+      uctx.fillStyle = active ? '#ffe066' : (hovered ? '#2a2a2a' : '#1a1a1a');
+      uctx.fill();
+      uctx.strokeStyle = hovered ? '#ffe066' : '#444';
+      uctx.lineWidth = 2; uctx.stroke();
+      uctx.fillStyle = active ? '#000' : '#fff';
+      uctx.font = 'bold 13px Georgia';
+      uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+      uctx.fillText(item.label, item.x, item.y);
+
+    } else {
+      uctx.fillStyle = active ? '#ffe066' : (hovered ? '#222' : '#161616');
+      uctx.strokeStyle = hovered || active ? '#ffe066' : '#3a3a3a';
+      uctx.lineWidth = 2;
+      uctx.beginPath();
+      uctx.roundRect(item.x - item.w/2, item.y - item.h/2, item.w, item.h, 8);
+      uctx.fill(); uctx.stroke();
+      uctx.fillStyle = active ? '#000' : (hovered ? '#ffe066' : '#ddd');
+      uctx.font = '13px Georgia';
+      uctx.textAlign = 'center'; uctx.textBaseline = 'middle';
+      uctx.fillText(item.label, item.x, item.y);
+    }
+
+    // Progress ring
+    if (progress > 0) {
+      const r = (item.r ?? Math.max(item.w, item.h) / 2) + 9;
+      uctx.beginPath();
+      uctx.arc(item.x, item.y, r, -Math.PI/2, -Math.PI/2 + progress * Math.PI * 2);
+      uctx.strokeStyle = '#ffe066';
+      uctx.lineWidth = 3;
+      uctx.stroke();
+    }
+  });
+}
+
+// ─── Drawing stroke ────────────────────────────────────────────────────────────
+function drawStroke(x, y) {
+  if (currentTool === 'eraser') {
+    dctx.clearRect(x - currentSize*3, y - currentSize*3, currentSize*6, currentSize*6);
+    return;
+  }
+  if (currentTool === 'spray') {
+    for (let i = 0; i < 20; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = Math.random() * currentSize * 4;
+      dctx.beginPath();
+      dctx.arc(x + Math.cos(a)*r, y + Math.sin(a)*r, 0.8, 0, Math.PI*2);
+      dctx.fillStyle = currentColor;
+      dctx.globalAlpha = 0.35;
+      dctx.fill();
+    }
+    dctx.globalAlpha = 1;
+    return;
+  }
+
+  dctx.beginPath();
+  if (lastX !== null) {
+    dctx.moveTo(lastX, lastY);
+    // Smooth curve through midpoint
+    const mx = (lastX + x) / 2;
+    const my = (lastY + y) / 2;
+    dctx.quadraticCurveTo(lastX, lastY, mx, my);
+  } else {
+    dctx.arc(x, y, currentSize/2, 0, Math.PI*2);
+  }
+  dctx.strokeStyle = currentColor;
+  dctx.lineWidth = currentTool === 'marker' ? currentSize * 3 : currentSize;
+  dctx.lineCap = 'round';
+  dctx.lineJoin = 'round';
+  dctx.globalAlpha = currentTool === 'marker' ? 0.35 : 1;
+  dctx.stroke();
+  dctx.globalAlpha = 1;
+}
+
+// ─── Cursor ────────────────────────────────────────────────────────────────────
+function drawCursor(fx, fy, drawing) {
+  const r = currentSize + 10;
+  // Outer ring
+  uctx.beginPath();
+  uctx.arc(fx, fy, r, 0, Math.PI*2);
+  uctx.strokeStyle = drawing ? currentColor : 'rgba(255,255,255,0.4)';
+  uctx.lineWidth = 2;
+  uctx.setLineDash(drawing ? [] : [5, 5]);
+  uctx.stroke();
+  uctx.setLineDash([]);
+  // Inner fill hint
+  if (drawing && currentTool !== 'eraser') {
+    uctx.beginPath();
+    uctx.arc(fx, fy, r - 3, 0, Math.PI*2);
+    uctx.fillStyle = currentColor;
+    uctx.globalAlpha = 0.12;
+    uctx.fill();
+    uctx.globalAlpha = 1;
+  }
+  // Center dot
+  uctx.beginPath();
+  uctx.arc(fx, fy, 3, 0, Math.PI*2);
+  uctx.fillStyle = drawing ? currentColor : 'rgba(255,255,255,0.6)';
+  uctx.fill();
+}
+
+// ─── Face pip ──────────────────────────────────────────────────────────────────
+function drawFacePip() {
+  const pw = 155, ph = 116, px = 640 - pw - 10, py = 480 - ph - 10;
+  uctx.save();
+  uctx.beginPath();
+  uctx.roundRect(px, py, pw, ph, 10);
+  uctx.clip();
+  uctx.translate(px + pw, py);
+  uctx.scale(-1, 1);
+  uctx.drawImage(videoEl, 0, 0, pw, ph);
+  uctx.restore();
+  uctx.strokeStyle = '#ffe066';
+  uctx.lineWidth = 2;
+  uctx.beginPath();
+  uctx.roundRect(px, py, pw, ph, 10);
+  uctx.stroke();
+  uctx.fillStyle = '#ffe066';
+  uctx.font = '11px Georgia';
+  uctx.textAlign = 'center';
+  uctx.fillText('YOU', px + pw/2, py - 5);
+}
+
+// ─── MediaPipe ─────────────────────────────────────────────────────────────────
+const hands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+hands.setOptions({ maxNumHands: 1, modelComplexity: 1,
+  minDetectionConfidence: 0.8, minTrackingConfidence: 0.7 });
+
+hands.onResults(results => {
+  uctx.clearRect(0, 0, 640, 480);
+
+  // Background
+  if (whiteCanvas) {
+    uctx.fillStyle = '#fff';
+    uctx.fillRect(0, 0, 640, 480);
+  } else {
+    uctx.save();
+    uctx.translate(640, 0); uctx.scale(-1, 1);
+    uctx.drawImage(results.image, 0, 0, 640, 480);
+    uctx.restore();
+  }
+
+  // Drawing layer
+  uctx.drawImage(drawCanvas, 0, 0);
+
+  // Face pip on white canvas
+  if (whiteCanvas) drawFacePip();
+
+  if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+    lastX = null; lastY = null;
+    isDrawing = false; drawFrames = 0;
+    fiveFrames = 0; gestureBuffer = [];
+    drawCooldown = 0;
+    return;
+  }
+
+  const lm = results.multiHandLandmarks[0];
+
+  // Raw finger position
+  rawX = (1 - lm[8].x) * 640;
+  rawY = lm[8].y * 480;
+
+  // Smooth finger position with lerp
+  smoothX += (rawX - smoothX) * SMOOTH;
+  smoothY += (rawY - smoothY) * SMOOTH;
+
+  const fx = smoothX, fy = smoothY;
+
+  // Stable gesture
+  const rawGesture = detectGesture(lm);
+  stableGesture = getStableGesture(rawGesture);
+
+  // Five fingers → toolbar (must hold 40 frames)
+  if (stableGesture === 'five') {
+    fiveFrames++;
+    lastX = null; lastY = null; isDrawing = false; drawFrames = 0;
+    if (fiveFrames >= FIVE_THRESHOLD && !toolbarOpen) openToolbar();
+  } else {
+    fiveFrames = 0;
+  }
+
+  // Toolbar mode
+  if (toolbarOpen) {
+    drawToolbar(fx, fy);
+    drawVoicePrompt();
+    drawCursor(fx, fy, false);
+    lastX = null; lastY = null; isDrawing = false;
+    return;
+  }
+
+  // Draw mode — must hold index gesture for DRAW_CONFIRM frames
+  if (stableGesture === 'draw') {
+    drawFrames++;
+    drawCooldown = DRAW_COOLDOWN; // reset cooldown
+    if (drawFrames >= DRAW_CONFIRM) {
+      isDrawing = true;
+      drawStroke(fx, fy);
+      lastX = fx; lastY = fy;
+    }
+    drawCursor(fx, fy, isDrawing);
+  } else {
+    // Lift pen after cooldown
+    drawFrames = 0;
+    if (drawCooldown > 0) {
+      drawCooldown--;
+      if (isDrawing) {
+        drawStroke(fx, fy);
+        lastX = fx; lastY = fy;
+      }
+      drawCursor(fx, fy, isDrawing);
+    } else {
+      isDrawing = false;
+      lastX = null; lastY = null;
+      drawCursor(fx, fy, false);
+    }
+  }
+});
+
+initSpeechRecognition();
+const camera = new Camera(videoEl, {
+  onFrame: async () => { await hands.send({ image: videoEl }); },
+  width: 640, height: 480,
+});
+camera.start();
+</script>
+</body>
+</html>
