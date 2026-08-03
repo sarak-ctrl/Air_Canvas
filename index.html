@@ -33,7 +33,6 @@ const uctx = uiCanvas.getContext('2d');
 drawCanvas.width = uiCanvas.width = 640;
 drawCanvas.height = uiCanvas.height = 480;
 
-// ─── State ───────────────────────────────────────────────────────────────────
 let currentColor = '#fff';
 let currentTool = 'pen';
 let currentSize = 4;
@@ -44,68 +43,56 @@ let recognition = null;
 let recognizing = false;
 let speechSupported = false;
 
-// Smoothed finger position
 let smoothX = 320, smoothY = 240;
 let rawX = 320, rawY = 240;
-const SMOOTH = 0.4; // increased for better responsiveness
+const SMOOTH = 0.4; 
 
-// Drawing continuity
 let lastX = null, lastY = null;
 let isDrawing = false;
-let drawFrames = 0; // must hold draw gesture for N frames before drawing starts
+let drawFrames = 0; 
 const DRAW_CONFIRM = 4;
-let drawCooldown = 0; // continue drawing for N frames after gesture lost
+let drawCooldown = 0; 
 const DRAW_COOLDOWN = 8;
 
-// Five-finger debounce — must hold for 40 frames
 let fiveFrames = 0;
-const FIVE_THRESHOLD = 60; // increased from 40
+const FIVE_THRESHOLD = 60; 
 
-// Gesture stability — only switch gesture after N consistent frames
 let gestureBuffer = [];
 const GESTURE_STABLE = 5;
 let stableGesture = 'none';
 
-// Hover for toolbar
 let hoverTarget = null;
 let hoverFrames = 0;
 const HOVER_THRESHOLD = 30;
 
-// ─── Tool definitions ────────────────────────────────────────────────────────
 const colors = ['#fff','#ff4444','#44aaff','#ffe066','#44ff88','#ff88cc','#ff8800','#aa44ff','#111'];
 const tools  = ['pen','brush','marker','eraser','spray'];
 const sizes  = [2, 4, 10, 20];
 const sizeLabels = ['S','M','L','XL'];
 
-// ─── Toolbar layout ───────────────────────────────────────────────────────────
 function buildToolbarItems() {
   let items = [];
   const cx = 320;
 
   items.push({ type: 'title', x: cx, y: 55, text: '✏️ Drawing Tools — hover to select' });
 
-  // Canvas mode
   [['📷 Camera', 0], ['🤍 White Canvas', 1]].forEach(([label, i]) => {
     items.push({ type: 'canvasMode', x: 195 + i * 185, y: 95, w: 155, h: 36, label, index: i });
   });
 
-  // Tools
   const toolLabels = ['🖊 Pen','🖌 Brush','🖍 Marker','⬜ Eraser','💨 Spray'];
   toolLabels.forEach((label, i) => {
     items.push({ type: 'tool', x: 55 + i * 118, y: 158, w: 105, h: 34, label, index: i });
   });
 
-  // Colors
   colors.forEach((c, i) => {
     items.push({ type: 'color', x: 68 + i * 58, y: 220, r: 18, color: c, index: i });
   });
 
-  // Sizes
   sizes.forEach((s, i) => {
     items.push({ type: 'size', x: 170 + i * 88, y: 278, r: 22, label: sizeLabels[i], value: s, index: i });
   });
 
-  // Buttons
   items.push({ type: 'clear', x: 210, y: 340, w: 140, h: 38, label: '🗑 Clear All' });
   items.push({ type: 'done',  x: 390, y: 340, w: 140, h: 38, label: '✅ Done' });
 
@@ -113,13 +100,11 @@ function buildToolbarItems() {
 }
 const toolbarItems = buildToolbarItems();
 
-// ─── Gesture detection (strict) ───────────────────────────────────────────────
 function detectGesture(lm) {
   const tips = [8, 12, 16, 20];
   const pips = [6, 10, 14, 18];
   const dips = [7, 11, 15, 19];
 
-  // Finger is extended only if tip is clearly above both dip AND pip
   const extended = tips.map((t, i) =>
     lm[t].y < lm[dips[i]].y - 0.025 &&
     lm[t].y < lm[pips[i]].y - 0.01
@@ -128,33 +113,28 @@ function detectGesture(lm) {
   const thumbTip = lm[4];
   const thumbIp  = lm[3];
   const thumbMcp = lm[2];
-  const thumbExtended = Math.abs(thumbTip.x - thumbMcp.x) > 0.08; // increased from 0.06
+  const thumbExtended = Math.abs(thumbTip.x - thumbMcp.x) > 0.08; 
 
   const [idx, mid, ring, pinky] = extended;
 
-  // FIVE: all 4 fingers clearly extended + thumb out
   if (idx && mid && ring && pinky && thumbExtended) return 'five';
 
-  // DRAW: index up, others mostly down (less strict)
-  const middleCurled = lm[12].y > lm[10].y + 0.02; // reduced from 0.03
-  const ringCurled   = lm[16].y > lm[14].y + 0.01; // reduced from 0.02
-  const pinkyCurled  = lm[20].y > lm[18].y + 0.01; // reduced from 0.02
+  const middleCurled = lm[12].y > lm[10].y + 0.02; 
+  const ringCurled   = lm[16].y > lm[14].y + 0.01; 
+  const pinkyCurled  = lm[20].y > lm[18].y + 0.01; 
 
   if (idx && middleCurled && ringCurled && pinkyCurled) return 'draw';
 
   return 'other';
 }
 
-// Stabilize gesture — only report a gesture after it's held for N frames
 function getStableGesture(raw) {
   gestureBuffer.push(raw);
   if (gestureBuffer.length > GESTURE_STABLE) gestureBuffer.shift();
-  // Return raw gesture only if all recent frames agree
   if (gestureBuffer.every(g => g === raw)) return raw;
-  return stableGesture; // keep previous stable gesture
+  return stableGesture; 
 }
 
-// ─── Toolbar helpers ───────────────────────────────────────────────────────────
 function isOver(item, fx, fy) {
   if (item.type === 'color' || item.type === 'size') {
     return Math.hypot(fx - item.x, fy - item.y) < item.r + 12;
@@ -321,7 +301,6 @@ function updateHover(fx, fy) {
   }
 }
 
-// ─── Draw Toolbar ──────────────────────────────────────────────────────────────
 function drawToolbar(fx, fy) {
   uctx.fillStyle = 'rgba(10,10,10,0.88)';
   uctx.beginPath();
@@ -376,7 +355,6 @@ function drawToolbar(fx, fy) {
       uctx.fillText(item.label, item.x, item.y);
     }
 
-    // Progress ring
     if (progress > 0) {
       const r = (item.r ?? Math.max(item.w, item.h) / 2) + 9;
       uctx.beginPath();
@@ -388,7 +366,6 @@ function drawToolbar(fx, fy) {
   });
 }
 
-// ─── Drawing stroke ────────────────────────────────────────────────────────────
 function drawStroke(x, y) {
   if (currentTool === 'eraser') {
     dctx.clearRect(x - currentSize*3, y - currentSize*3, currentSize*6, currentSize*6);
@@ -411,7 +388,6 @@ function drawStroke(x, y) {
   dctx.beginPath();
   if (lastX !== null) {
     dctx.moveTo(lastX, lastY);
-    // Smooth curve through midpoint
     const mx = (lastX + x) / 2;
     const my = (lastY + y) / 2;
     dctx.quadraticCurveTo(lastX, lastY, mx, my);
@@ -427,10 +403,8 @@ function drawStroke(x, y) {
   dctx.globalAlpha = 1;
 }
 
-// ─── Cursor ────────────────────────────────────────────────────────────────────
 function drawCursor(fx, fy, drawing) {
   const r = currentSize + 10;
-  // Outer ring
   uctx.beginPath();
   uctx.arc(fx, fy, r, 0, Math.PI*2);
   uctx.strokeStyle = drawing ? currentColor : 'rgba(255,255,255,0.4)';
@@ -438,7 +412,6 @@ function drawCursor(fx, fy, drawing) {
   uctx.setLineDash(drawing ? [] : [5, 5]);
   uctx.stroke();
   uctx.setLineDash([]);
-  // Inner fill hint
   if (drawing && currentTool !== 'eraser') {
     uctx.beginPath();
     uctx.arc(fx, fy, r - 3, 0, Math.PI*2);
@@ -447,14 +420,12 @@ function drawCursor(fx, fy, drawing) {
     uctx.fill();
     uctx.globalAlpha = 1;
   }
-  // Center dot
   uctx.beginPath();
   uctx.arc(fx, fy, 3, 0, Math.PI*2);
   uctx.fillStyle = drawing ? currentColor : 'rgba(255,255,255,0.6)';
   uctx.fill();
 }
 
-// ─── Face pip ──────────────────────────────────────────────────────────────────
 function drawFacePip() {
   const pw = 155, ph = 116, px = 640 - pw - 10, py = 480 - ph - 10;
   uctx.save();
@@ -476,7 +447,6 @@ function drawFacePip() {
   uctx.fillText('YOU', px + pw/2, py - 5);
 }
 
-// ─── MediaPipe ─────────────────────────────────────────────────────────────────
 const hands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
 hands.setOptions({ maxNumHands: 1, modelComplexity: 1,
   minDetectionConfidence: 0.8, minTrackingConfidence: 0.7 });
@@ -484,7 +454,6 @@ hands.setOptions({ maxNumHands: 1, modelComplexity: 1,
 hands.onResults(results => {
   uctx.clearRect(0, 0, 640, 480);
 
-  // Background
   if (whiteCanvas) {
     uctx.fillStyle = '#fff';
     uctx.fillRect(0, 0, 640, 480);
@@ -495,10 +464,8 @@ hands.onResults(results => {
     uctx.restore();
   }
 
-  // Drawing layer
   uctx.drawImage(drawCanvas, 0, 0);
 
-  // Face pip on white canvas
   if (whiteCanvas) drawFacePip();
 
   if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
@@ -511,21 +478,17 @@ hands.onResults(results => {
 
   const lm = results.multiHandLandmarks[0];
 
-  // Raw finger position
   rawX = (1 - lm[8].x) * 640;
   rawY = lm[8].y * 480;
 
-  // Smooth finger position with lerp
   smoothX += (rawX - smoothX) * SMOOTH;
   smoothY += (rawY - smoothY) * SMOOTH;
 
   const fx = smoothX, fy = smoothY;
 
-  // Stable gesture
   const rawGesture = detectGesture(lm);
   stableGesture = getStableGesture(rawGesture);
 
-  // Five fingers → toolbar (must hold 40 frames)
   if (stableGesture === 'five') {
     fiveFrames++;
     lastX = null; lastY = null; isDrawing = false; drawFrames = 0;
@@ -534,7 +497,6 @@ hands.onResults(results => {
     fiveFrames = 0;
   }
 
-  // Toolbar mode
   if (toolbarOpen) {
     drawToolbar(fx, fy);
     drawVoicePrompt();
@@ -543,10 +505,9 @@ hands.onResults(results => {
     return;
   }
 
-  // Draw mode — must hold index gesture for DRAW_CONFIRM frames
   if (stableGesture === 'draw') {
     drawFrames++;
-    drawCooldown = DRAW_COOLDOWN; // reset cooldown
+    drawCooldown = DRAW_COOLDOWN; 
     if (drawFrames >= DRAW_CONFIRM) {
       isDrawing = true;
       drawStroke(fx, fy);
